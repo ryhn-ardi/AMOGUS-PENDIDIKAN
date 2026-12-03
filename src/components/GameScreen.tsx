@@ -396,6 +396,42 @@ export const GameScreen: React.FC<Props> = ({
   // Door interaction state
   const [nearDoor, setNearDoor] = useState<RoomDoor | null>(null);
 
+  // Refs for latest props/callbacks so the 60fps game loop NEVER restarts on parent updates
+  const wsRef = useRef<WebSocket | null>(ws);
+  const onlineRoomRef = useRef<OnlineRoomData | null>(onlineRoom);
+  const initialOnlinePlayersRef = useRef<Player[] | undefined>(initialOnlinePlayers);
+  const initialStationsRef = useRef<TaskStation[] | undefined>(initialStations);
+  const configRef = useRef<GameConfig>(config);
+  const onGameOverRef = useRef(onGameOver);
+  const playerNameRef = useRef(playerName);
+  const playerClassRef = useRef(playerClass);
+  const attendanceNumberRef = useRef(attendanceNumber);
+  const activeQuizRef = useRef(activeQuiz);
+
+  useEffect(() => { wsRef.current = ws; }, [ws]);
+  useEffect(() => { onlineRoomRef.current = onlineRoom; }, [onlineRoom]);
+  useEffect(() => { initialOnlinePlayersRef.current = initialOnlinePlayers; }, [initialOnlinePlayers]);
+  useEffect(() => { initialStationsRef.current = initialStations; }, [initialStations]);
+  useEffect(() => { configRef.current = config; }, [config]);
+  useEffect(() => { onGameOverRef.current = onGameOver; }, [onGameOver]);
+  useEffect(() => { playerNameRef.current = playerName; }, [playerName]);
+  useEffect(() => { playerClassRef.current = playerClass; }, [playerClass]);
+  useEffect(() => { attendanceNumberRef.current = attendanceNumber; }, [attendanceNumber]);
+  useEffect(() => { activeQuizRef.current = activeQuiz; }, [activeQuiz]);
+
+  const lastHudRef = useRef({
+    lives: -1,
+    room: '',
+    speed: '',
+    shieldCd: -1,
+    shieldActive: false,
+    canTask: false,
+    doorId: '',
+    doorOpen: false,
+    crewAlive: -1,
+    impAlive: -1
+  });
+
   // Mutable Game Loop State
   const gameRef = useRef<{
     t: number;
@@ -415,6 +451,16 @@ export const GameScreen: React.FC<Props> = ({
     quizStartTime: number;
     activeStationIndex: number | null;
     lastNetSyncTime: number;
+    lastFsSyncTime: number;
+    lastSentState: {
+      x: number;
+      y: number;
+      dir: number;
+      angle: number;
+      workUntil: number;
+      shieldEndTime: number;
+      wasMoving: boolean;
+    };
     doors: RoomDoor[];
   }>({
     t: 0,
@@ -434,8 +480,23 @@ export const GameScreen: React.FC<Props> = ({
     quizStartTime: 0,
     activeStationIndex: null,
     lastNetSyncTime: 0,
+    lastFsSyncTime: 0,
+    lastSentState: {
+      x: 0,
+      y: 0,
+      dir: 1,
+      angle: 0,
+      workUntil: 0,
+      shieldEndTime: 0,
+      wasMoving: false
+    },
     doors: INITIAL_ROOM_DOORS.map(d => ({ ...d }))
   });
+
+  const handleJoystickMove = useCallback((vector: { x: number; y: number }) => {
+    gameRef.current.joystickVector = vector;
+    if (gameRef.current.inputBuffer) gameRef.current.inputBuffer.joystick = vector;
+  }, []);
 
   const bannerTimeoutRef = useRef<any>(null);
   const showBanner = useCallback((text: string) => {
@@ -523,16 +584,16 @@ export const GameScreen: React.FC<Props> = ({
     sounds.playDoor(door.isOpen);
     showBanner(door.isOpen ? `${door.name} Terbuka!` : `${door.name} Ditutup!`);
 
-    if (onlineRoom) {
+    const room = onlineRoomRef.current;
+    if (room) {
       const payload = { doorId, isOpen: door.isOpen, timestamp: nowMs };
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'toggle_door', ...payload }));
-      } else {
-        api.sendAction(onlineRoom.code, 'toggle_door', payload).catch(() => {});
+      const socket = wsRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'toggle_door', roomCode: room.code, ...payload }));
       }
-      firebaseMultiplayer.toggleDoorState(onlineRoom.code, doorId, door.isOpen, nowMs).catch(() => {});
+      firebaseMultiplayer.toggleDoorState(room.code, doorId, door.isOpen, nowMs).catch(() => {});
     }
-  }, [onlineRoom, ws, showBanner]);
+  }, [showBanner]);
 
   // Mobile Legends / Roblox style friction-free Wall Sliding Physics
   const moveEntity = (p: Player, moveVx: number, moveVy: number, r = 13) => {
@@ -604,12 +665,15 @@ export const GameScreen: React.FC<Props> = ({
   // Skill Trigger
   const triggerSkill = useCallback((p: Player) => {
     const g = gameRef.current;
+    const cfg = configRef.current;
+    const room = onlineRoomRef.current;
+    const socket = wsRef.current;
     if (!p || p.dead || g.over || p.workUntil > g.t) return;
 
     if (p.role === 'impostor') {
       if (g.t < (p.shootCooldownUntil || 0)) return;
       sounds.playShoot();
-      p.shootCooldownUntil = g.t + config.impostorShotCooldown;
+      p.shootCooldownUntil = g.t + cfg.impostorShotCooldown;
 
       let target: { x: number; y: number } | null = null;
       let minDist = 520;
@@ -638,31 +702,37 @@ export const GameScreen: React.FC<Props> = ({
       });
 
       // Broadcast to other players
-      if (onlineRoom && p.isMe) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'shoot_bullet', angle }));
+      if (room && (p.isMe || p.isAI)) {
+        const bulletPayload = { shooterId: p.id, x: Math.round(p.x), y: Math.round(p.y), angle };
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'bullet_fired', roomCode: room.code, ...bulletPayload }));
         }
-        api.sendAction(onlineRoom.code, 'shoot_bullet', { angle }).catch(() => {});
+        api.sendAction(room.code, 'bullet_fired', bulletPayload).catch(() => {});
       }
     } else {
       // Crew Shield
       if (g.t < p.shieldCooldownUntil) return;
       sounds.playShield();
-      p.shieldEndTime = g.t + config.shieldDuration;
-      p.shieldCooldownUntil = g.t + Math.max(config.shieldCooldown, config.shieldDuration);
+      p.shieldEndTime = g.t + cfg.shieldDuration;
+      p.shieldCooldownUntil = g.t + Math.max(cfg.shieldCooldown, cfg.shieldDuration);
 
       if (p.isMe) {
-        showBanner("Tameng aktif! Kebal dari serangan selama " + config.shieldDuration + " detik.");
+        showBanner("Tameng aktif! Kebal dari serangan selama " + cfg.shieldDuration + " detik.");
       }
 
-      if (onlineRoom && p.isMe) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'use_shield' }));
+      if (room && (p.isMe || p.isAI)) {
+        const shieldPayload = {
+          playerId: p.id,
+          shieldEndTime: p.shieldEndTime,
+          shieldCooldownUntil: p.shieldCooldownUntil
+        };
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'shield_used', roomCode: room.code, ...shieldPayload }));
         }
-        api.sendAction(onlineRoom.code, 'use_shield', {}).catch(() => {});
+        api.sendAction(room.code, 'shield_used', shieldPayload).catch(() => {});
       }
     }
-  }, [config, showBanner, ws, onlineRoom]);
+  }, [showBanner]);
 
   // Open Quiz
   const interactTask = useCallback(() => {
@@ -682,14 +752,19 @@ export const GameScreen: React.FC<Props> = ({
     g.activeStationIndex = s.i;
 
     // Notify online server that player started task
-    if (onlineRoom) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
+    const room = onlineRoomRef.current;
+    const socket = wsRef.current;
+    if (room) {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
           type: 'player_update',
-          workUntil: me.workUntil
+          roomCode: room.code,
+          playerId: me.id,
+          workUntil: me.workUntil,
+          updatedAt: Date.now()
         }));
       }
-      api.sendAction(onlineRoom.code, 'player_update', { workUntil: me.workUntil }).catch(() => {});
+      api.sendAction(room.code, 'player_update', { workUntil: me.workUntil }).catch(() => {});
     }
 
     setActiveQuiz({
@@ -699,20 +774,25 @@ export const GameScreen: React.FC<Props> = ({
       answered: false,
       selectedIdx: null
     });
-  }, [getNextQuestion, ws, onlineRoom]);
+  }, [getNextQuestion]);
 
-  // Check Team Victory condition (Solo Mode)
+  // Check Team Victory condition
   const checkGameEndCondition = useCallback(() => {
     const g = gameRef.current;
     if (g.over) return;
 
-    // If online, server is the source of truth for match victory
-    if (onlineRoom && ws) return;
+    const cfg = configRef.current;
+    const room = onlineRoomRef.current;
+    const socket = wsRef.current;
 
-    const survivingCrewPlayers = g.players.filter(p => p.role === 'crew' && !p.dead);
-    const survivingImpPlayers = g.players.filter(p => p.role === 'impostor' && !p.dead);
-    const totalCrewPlayers = g.players.filter(p => p.role === 'crew');
-    const totalImpPlayers = g.players.filter(p => p.role === 'impostor');
+    // In online mode, only the host resolves victory to prevent duplicate game_over broadcasts
+    if (room && g.myPlayer && room.hostId !== g.myPlayer.id) return;
+
+    const activePlayers = g.players.filter(p => !p.isSpectator);
+    const survivingCrewPlayers = activePlayers.filter(p => p.role === 'crew' && !p.dead);
+    const survivingImpPlayers = activePlayers.filter(p => p.role === 'impostor' && !p.dead);
+    const totalCrewPlayers = activePlayers.filter(p => p.role === 'crew');
+    const totalImpPlayers = activePlayers.filter(p => p.role === 'impostor');
 
     setSurvivingCrew(survivingCrewPlayers.length);
     setSurvivingImps(survivingImpPlayers.length);
@@ -728,24 +808,23 @@ export const GameScreen: React.FC<Props> = ({
       reason = `Semua penyusup tertangkap! Kru yang tersisa (${survivingCrewPlayers.length}/${totalCrewPlayers.length} orang) berhasil mempertahankan sekolah hingga titik akhir.`;
     }
     // Kondisi 2: SEMUA SISWA (SURVIVOR) YANG TERSISA SUDAH MENJAWAB SEMUA SOAL -> Tim Kru Menang!
-    else if (survivingCrewPlayers.length > 0 && survivingCrewPlayers.every(c => c.doneTasks >= config.tasksToWin)) {
+    else if (survivingCrewPlayers.length > 0 && survivingCrewPlayers.every(c => c.doneTasks >= cfg.tasksToWin)) {
       winnerTeam = 'crew';
       winnerTitle = '🏆 TIM DETEKTIF / KRU MENANG!';
-      reason = `Seluruh siswa detektif yang bertahan (${survivingCrewPlayers.length} siswa) berhasil menyelesaikan ${config.tasksToWin} soal kuis! Alarm keamanan sekolah berhasil diaktifkan.`;
+      reason = `Seluruh siswa detektif yang bertahan (${survivingCrewPlayers.length} siswa) berhasil menyelesaikan ${cfg.tasksToWin} soal kuis! Alarm keamanan sekolah berhasil diaktifkan.`;
     }
     // Kondisi 3: PENYUSUP MENANG JIKA MEMBUNUH SEMUA SURVIVOR DAN MENGERJAKAN SEMUA SOAL!
     else if (survivingCrewPlayers.length === 0 && totalCrewPlayers.length > 0) {
-      const impCompletedAllTasks = totalImpPlayers.some(imp => imp.doneTasks >= config.tasksToWin) ||
-        totalImpPlayers.reduce((acc, imp) => acc + imp.doneTasks, 0) >= config.tasksToWin;
+      const impCompletedAllTasks = totalImpPlayers.some(imp => imp.doneTasks >= cfg.tasksToWin) ||
+        totalImpPlayers.reduce((acc, imp) => acc + imp.doneTasks, 0) >= cfg.tasksToWin;
 
       if (impCompletedAllTasks) {
         winnerTeam = 'impostor';
         winnerTitle = '🚨 TIM PENYUSUP MENANG!';
-        reason = `Penyusup berhasil mengeliminasi semua siswa detektif DAN telah menyelesaikan seluruh soal tugas sekolah (${config.tasksToWin} soal)! Penyusup menang mutlak.`;
+        reason = `Penyusup berhasil mengeliminasi semua siswa detektif DAN telah menyelesaikan seluruh soal tugas sekolah (${cfg.tasksToWin} soal)! Penyusup menang mutlak.`;
       } else {
-        // Kru sudah habis, tetapi penyusup belum menyelesaikan semua soal
         if (g.myPlayer?.role === 'impostor') {
-          showBanner(`Semua siswa telah tertangkap! Selesaikan ${config.tasksToWin - (g.myPlayer.doneTasks || 0)} soal lagi di stasiun untuk memenangkan permainan!`);
+          showBanner(`Semua siswa telah tertangkap! Selesaikan ${cfg.tasksToWin - (g.myPlayer.doneTasks || 0)} soal lagi di stasiun untuk memenangkan permainan!`);
         }
       }
     }
@@ -758,8 +837,8 @@ export const GameScreen: React.FC<Props> = ({
         sounds.playDefeat();
       }
 
-      const matchDuration = Math.round(g.t);
-      const leaderboard = calculateLeaderboard(g.players, matchDuration);
+      const matchDuration = Math.max(1, Math.round(g.t));
+      const leaderboard = calculateLeaderboard(activePlayers, matchDuration);
 
       const summary: MatchSummary = {
         id: 'match-' + Date.now(),
@@ -781,10 +860,17 @@ export const GameScreen: React.FC<Props> = ({
         leaderboard
       };
 
+      if (room) {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'game_over', roomCode: room.code, summary }));
+        }
+        api.sendAction(room.code, 'end_game', { summary }).catch(() => {});
+      }
+
       saveMatchResult(summary);
-      onGameOver(summary);
+      onGameOverRef.current(summary);
     }
-  }, [config.tasksToWin, onGameOver, onlineRoom, ws]);
+  }, [showBanner]);
 
   // Answer Quiz Option
   const handleAnswerOption = (selectedItemIdx: number) => {
@@ -805,6 +891,9 @@ export const GameScreen: React.FC<Props> = ({
       selectedIdx: selectedItemIdx
     } : null);
 
+    const room = onlineRoomRef.current;
+    const socket = wsRef.current;
+
     if (isCorrect) {
       sounds.playCorrect();
       me.correctAnswers++;
@@ -812,18 +901,26 @@ export const GameScreen: React.FC<Props> = ({
       me.completedBitmask |= (1 << activeQuiz.stationIndex);
       showBanner(`Benar! (${answerDuration} dtk). Kecepatan naik ke ${(getSpeed(me)/200).toFixed(2)}x!`);
 
-      if (onlineRoom) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: 'task_completed',
-            stationIndex: activeQuiz.stationIndex,
-            duration: answerDuration
-          }));
+      if (room) {
+        const progressPayload = {
+          playerId: me.id,
+          doneTasks: me.doneTasks,
+          correctAnswers: me.correctAnswers,
+          totalAttempts: me.totalAttempts,
+          completedBitmask: me.completedBitmask,
+          message: `${me.name} (${me.playerClass || '-'}) berhasil menyelesaikan soal!`
+        };
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'task_progress', roomCode: room.code, ...progressPayload }));
         }
-        api.sendAction(onlineRoom.code, 'task_completed', {
-          stationIndex: activeQuiz.stationIndex,
-          duration: answerDuration
+        api.sendAction(room.code, 'player_update', {
+          playerId: me.id,
+          doneTasks: me.doneTasks,
+          correctAnswers: me.correctAnswers,
+          totalAttempts: me.totalAttempts,
+          completedBitmask: me.completedBitmask
         }).catch(() => {});
+        api.sendAction(room.code, 'task_progress', progressPayload).catch(() => {});
       }
     } else {
       sounds.playWrong();
@@ -831,15 +928,11 @@ export const GameScreen: React.FC<Props> = ({
       me.lockedStations[activeQuiz.stationIndex] = g.t + 6;
       showBanner(`Kurang tepat! Stasiun terkunci selama 6 detik.`);
 
-      if (onlineRoom) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: 'task_failed',
-            stationIndex: activeQuiz.stationIndex
-          }));
-        }
-        api.sendAction(onlineRoom.code, 'task_failed', {
-          stationIndex: activeQuiz.stationIndex
+      if (room) {
+        api.sendAction(room.code, 'player_update', {
+          playerId: me.id,
+          wrongAnswers: me.wrongAnswers,
+          totalAttempts: me.totalAttempts
         }).catch(() => {});
       }
     }
@@ -849,14 +942,19 @@ export const GameScreen: React.FC<Props> = ({
       if (me) {
         me.workUntil = 0;
         me.invulnerableUntil = g.t + 1.5;
-        if (onlineRoom) {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
+        const r = onlineRoomRef.current;
+        const s = wsRef.current;
+        if (r) {
+          if (s && s.readyState === WebSocket.OPEN) {
+            s.send(JSON.stringify({
               type: 'player_update',
-              workUntil: 0
+              roomCode: r.code,
+              playerId: me.id,
+              workUntil: 0,
+              updatedAt: Date.now()
             }));
           }
-          api.sendAction(onlineRoom.code, 'player_update', { workUntil: 0 }).catch(() => {});
+          api.sendAction(r.code, 'player_update', { workUntil: 0 }).catch(() => {});
         }
       }
       g.activeStationIndex = null;
@@ -892,21 +990,85 @@ export const GameScreen: React.FC<Props> = ({
       }
     }
 
-    if (onlineRoom && target.isMe) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          type: 'player_hit'
-        }));
+    const room = onlineRoomRef.current;
+    const socket = wsRef.current;
+    if (room && (target.isMe || target.isAI)) {
+      api.sendAction(room.code, 'player_update', {
+        playerId: target.id,
+        hp: target.hp,
+        dead: target.dead,
+        eliminatedAt: target.eliminatedAt
+      }).catch(() => {});
+
+      if (target.dead) {
+        const elimPayload = {
+          playerId: target.id,
+          eliminatedAt: target.eliminatedAt,
+          message: `${target.name} (${target.playerClass || '-'}) tertangkap oleh penyusup!`
+        };
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'player_eliminated', roomCode: room.code, ...elimPayload }));
+        }
+        api.sendAction(room.code, 'player_eliminated', elimPayload).catch(() => {});
+      } else {
+        const dmgPayload = {
+          playerId: target.id,
+          hp: target.hp,
+          message: `${target.name} terkena serangan! (Nyawa: ${target.hp})`
+        };
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'player_damaged', roomCode: room.code, ...dmgPayload }));
+        }
+        api.sendAction(room.code, 'player_damaged', dmgPayload).catch(() => {});
       }
-      api.sendAction(onlineRoom.code, 'player_hit', {}).catch(() => {});
     }
 
     checkGameEndCondition();
-  }, [checkGameEndCondition, showBanner, ws, onlineRoom]);
+  }, [checkGameEndCondition, showBanner]);
 
-  // Main Effect: Init Game and NetSync
+  const processGameEventRef = useRef<(type: string, payload: any) => void>(() => {});
+
+  // Attach WebSocket message handler & room registration cleanly without resetting the game loop on reconnect
+  useEffect(() => {
+    const room = onlineRoomRef.current;
+    if (!ws || !room) return;
+
+    const registerWsRoom = () => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'join_ws_room',
+          roomCode: room.code,
+          playerId: myPlayerId || ''
+        }));
+      }
+    };
+
+    registerWsRoom();
+    ws.addEventListener('open', registerWsRoom);
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        processGameEventRef.current(msg.type, msg);
+      } catch (e) {
+        console.error('Error handling ws message in game', e);
+      }
+    };
+
+    return () => {
+      ws.removeEventListener('open', registerWsRoom);
+    };
+  }, [ws, onlineRoom?.code, myPlayerId]);
+
+  // Main Effect: Init Game and NetSync (ONLY runs once per match session!)
   useEffect(() => {
     const g = gameRef.current;
+    const cfg = configRef.current;
+    const activeOnlineRoom = onlineRoomRef.current;
+    const initPlayers = initialOnlinePlayersRef.current;
+    const initStations = initialStationsRef.current;
+    const mountTimeMs = Date.now();
+
     g.t = 0;
     g.over = false;
     g.bullets = [];
@@ -918,14 +1080,18 @@ export const GameScreen: React.FC<Props> = ({
     };
     g.doors = INITIAL_ROOM_DOORS.map(d => ({ ...d }));
     g.joystickVector = { x: 0, y: 0 };
+    g.cameraPos = { x: 0, y: 0 };
+    g.lastNetSyncTime = 0;
+    g.lastFsSyncTime = 0;
 
     // Online Mode setup
-    if (onlineRoom && initialOnlinePlayers && initialOnlinePlayers.length > 0) {
-      g.stations = (initialStations && initialStations.length > 0)
-        ? initialStations
-        : generateRandomizedStations(Math.max(config.tasksToWin, 8));
+    if (activeOnlineRoom && initPlayers && initPlayers.length > 0) {
+      g.stations = (initStations && initStations.length > 0)
+        ? initStations
+        : generateRandomizedStations(Math.max(cfg.tasksToWin, 8));
 
-      g.players = initialOnlinePlayers.map(p => {
+      const isHostClient = activeOnlineRoom.hostId === (myPlayerId || '');
+      g.players = initPlayers.map(p => {
         const isMe = p.id === myPlayerId || p.isMe;
         const [safeX, safeY] = getSafeSpawn(p.x, p.y);
         return {
@@ -933,11 +1099,23 @@ export const GameScreen: React.FC<Props> = ({
           x: safeX,
           y: safeY,
           isMe,
-          isAI: false
+          // Only host simulates online AI bots; other clients interpolate them smoothly
+          isAI: isHostClient ? !!p.isAI : false
         };
       });
 
       g.myPlayer = g.players.find(p => p.isMe) || null;
+      if (g.myPlayer) {
+        g.lastSentState = {
+          x: Math.round(g.myPlayer.x),
+          y: Math.round(g.myPlayer.y),
+          dir: g.myPlayer.dir,
+          angle: g.myPlayer.angle || 0,
+          workUntil: g.myPlayer.workUntil || 0,
+          shieldEndTime: g.myPlayer.shieldEndTime || 0,
+          wasMoving: false
+        };
+      }
       const crewCount = g.players.filter(p => p.role === 'crew').length;
       const impCount = g.players.filter(p => p.role === 'impostor').length;
       setTotalCrew(crewCount);
@@ -949,34 +1127,34 @@ export const GameScreen: React.FC<Props> = ({
           ? "Mode Spektator Aktif: Memantau jalannya pertandingan kelas!"
           : g.myPlayer?.role === 'impostor'
           ? "Kamu adalah PENYUSUP! Tangkap kru dan gagalkan tugas mereka."
-          : `Kamu adalah KRU (${playerClass})! Kerjakan soal di stasiun dan bertahan dari penyusup.`
+          : `Kamu adalah KRU (${playerClassRef.current})! Kerjakan soal di stasiun dan bertahan dari penyusup.`
       );
     } 
     // Solo / Practice Mode setup with AI Bots
     else {
-      const stationCount = isSpectator ? 10 : Math.max(config.tasksToWin, 6);
+      const stationCount = isSpectator ? 10 : Math.max(cfg.tasksToWin, 6);
       g.stations = generateRandomizedStations(stationCount);
 
       const crewCount = isSpectator ? 6 : 4;
       setTotalCrew(crewCount);
       setSurvivingCrew(crewCount);
-      setSurvivingImps(config.impostorsCount);
+      setSurvivingImps(cfg.impostorsCount);
 
       const crew: Player[] = Array.from({ length: crewCount }, (_, i) => {
         const isMe = !isSpectator && i === 0;
         const [spawnX, spawnY] = getSafeSpawn(CP[i % CP.length][0], CP[i % CP.length][1]);
         return {
           id: `crew-${i}`,
-          name: isMe ? (playerName || 'Kamu') : BOT_CREW_NAMES[i % BOT_CREW_NAMES.length],
-          playerClass: isMe ? playerClass : BOT_CLASSES[i % BOT_CLASSES.length],
-          attendanceNumber: isMe ? (attendanceNumber || '01') : String(i + 1).padStart(2, '0'),
+          name: isMe ? (playerNameRef.current || 'Kamu') : BOT_CREW_NAMES[i % BOT_CREW_NAMES.length],
+          playerClass: isMe ? playerClassRef.current : BOT_CLASSES[i % BOT_CLASSES.length],
+          attendanceNumber: isMe ? (attendanceNumberRef.current || '01') : String(i + 1).padStart(2, '0'),
           role: 'crew',
           color: CREW_COLORS[i % CREW_COLORS.length],
           x: spawnX,
           y: spawnY,
           dir: 1,
-          hp: config.crewLives,
-          maxHp: config.crewLives,
+          hp: cfg.crewLives,
+          maxHp: cfg.crewLives,
           dead: false,
           isMe,
           isAI: !isMe,
@@ -998,7 +1176,7 @@ export const GameScreen: React.FC<Props> = ({
         };
       });
 
-      const imps: Player[] = Array.from({ length: config.impostorsCount }, (_, i) => {
+      const imps: Player[] = Array.from({ length: cfg.impostorsCount }, (_, i) => {
         const [spawnX, spawnY] = getSafeSpawn(IP[i % IP.length][0], IP[i % IP.length][1]);
         return {
           id: `imp-${i}`,
@@ -1043,22 +1221,32 @@ export const GameScreen: React.FC<Props> = ({
       );
     }
 
-    const lastEventIdRef = { current: 0 };
+    const applyRemotePosition = (p: Player, data: any) => {
+      const incomingTs = Number(data.updatedAt || Date.now());
+      const prevTs = p.remoteNetTimestamp || 0;
+      if (incomingTs < prevTs) return; // Drop stale out-of-order packets (no rubber-banding!)
+
+      p.remoteNetTimestamp = incomingTs;
+      p.remoteLastUpdate = performance.now();
+      if (typeof data.x === 'number') p.remoteTargetX = data.x;
+      if (typeof data.y === 'number') p.remoteTargetY = data.y;
+      if (typeof data.vx === 'number') p.remoteVx = data.vx;
+      if (typeof data.vy === 'number') p.remoteVy = data.vy;
+      if (typeof data.dir === 'number') p.dir = data.dir;
+      if (typeof data.angle === 'number') p.angle = data.angle;
+      if (typeof data.workUntil === 'number') p.workUntil = data.workUntil;
+      if (typeof data.shieldEndTime === 'number') p.shieldEndTime = data.shieldEndTime;
+    };
 
     const processGameEvent = (type: string, payload: any) => {
       if (type === 'player_moved' || type === 'player_update') {
         const p = g.players.find(x => x.id === payload.playerId);
-        if (p && !p.isMe) {
-          if (typeof payload.x === 'number') (p as any).targetX = payload.x;
-          if (typeof payload.y === 'number') (p as any).targetY = payload.y;
-          if (typeof payload.dir === 'number') p.dir = payload.dir;
-          if (typeof payload.angle === 'number') p.angle = payload.angle;
-          if (typeof payload.workUntil === 'number') p.workUntil = payload.workUntil;
-          if (typeof payload.shieldEndTime === 'number') p.shieldEndTime = payload.shieldEndTime;
+        if (p && !p.isMe && !p.isAI) {
+          applyRemotePosition(p, payload);
         }
       } else if (type === 'bullet_fired') {
         const shooter = g.players.find(x => x.id === payload.shooterId);
-        if (shooter && !shooter.isMe) {
+        if (shooter && !shooter.isMe && !shooter.isAI) {
           sounds.playShoot();
           [-0.32, 0, 0.32].forEach(offset => {
             g.bullets.push({
@@ -1072,7 +1260,7 @@ export const GameScreen: React.FC<Props> = ({
         }
       } else if (type === 'shield_used') {
         const p = g.players.find(x => x.id === payload.playerId);
-        if (p && !p.isMe) {
+        if (p && !p.isMe && !p.isAI) {
           sounds.playShield();
           p.shieldEndTime = payload.shieldEndTime;
           p.shieldCooldownUntil = payload.shieldCooldownUntil;
@@ -1088,14 +1276,14 @@ export const GameScreen: React.FC<Props> = ({
         if (payload.message) showBanner(payload.message);
       } else if (type === 'player_damaged') {
         const p = g.players.find(x => x.id === payload.playerId);
-        if (p) {
+        if (p && !p.isMe) {
           p.hp = payload.hp;
           sounds.playHit();
         }
         if (payload.message) showBanner(payload.message);
       } else if (type === 'player_eliminated') {
         const p = g.players.find(x => x.id === payload.playerId);
-        if (p) {
+        if (p && !p.isMe) {
           p.dead = true;
           p.eliminatedAt = payload.eliminatedAt;
           sounds.playHit();
@@ -1115,6 +1303,7 @@ export const GameScreen: React.FC<Props> = ({
           }
         }
       } else if (type === 'game_over') {
+        if (g.over) return;
         g.over = true;
         if (payload.summary) {
           if (payload.summary.winnerTeam === 'crew') {
@@ -1123,17 +1312,27 @@ export const GameScreen: React.FC<Props> = ({
             sounds.playDefeat();
           }
           saveMatchResult(payload.summary);
-          onGameOver(payload.summary);
+          onGameOverRef.current(payload.summary);
         }
       }
     };
 
-    // WebSocket Incoming Message Handler
-    if (ws) {
-      ws.onmessage = (event) => {
+    processGameEventRef.current = processGameEvent;
+
+    // Attach WS listener if ws is already present
+    const currentWs = wsRef.current;
+    if (currentWs) {
+      if (activeOnlineRoom && currentWs.readyState === WebSocket.OPEN) {
+        currentWs.send(JSON.stringify({
+          type: 'join_ws_room',
+          roomCode: activeOnlineRoom.code,
+          playerId: myPlayerId || ''
+        }));
+      }
+      currentWs.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          processGameEvent(msg.type, msg);
+          processGameEventRef.current(msg.type, msg);
         } catch (e) {
           console.error('Error handling ws message in game', e);
         }
@@ -1145,9 +1344,10 @@ export const GameScreen: React.FC<Props> = ({
     let unsubEvents: (() => void) | null = null;
     let unsubDoors: (() => void) | null = null;
 
-    if (onlineRoom) {
+    if (activeOnlineRoom) {
       const activeMyId = myPlayerId || '';
-      unsubPlayers = firebaseMultiplayer.subscribePlayers(onlineRoom.code, activeMyId, (remotePlayers) => {
+      const isHostClient = activeOnlineRoom.hostId === activeMyId;
+      unsubPlayers = firebaseMultiplayer.subscribePlayers(activeOnlineRoom.code, activeMyId, (remotePlayers) => {
         if (g.over) return;
         remotePlayers.forEach((remote: Player) => {
           let local = g.players.find(p => p.id === remote.id);
@@ -1155,32 +1355,32 @@ export const GameScreen: React.FC<Props> = ({
             local = {
               ...remote,
               isMe: remote.id === activeMyId,
-              isAI: false
+              isAI: isHostClient ? !!remote.isAI : false
             };
             g.players.push(local);
           }
-          if (local && !local.isMe) {
-            (local as any).targetX = remote.x;
-            (local as any).targetY = remote.y;
-            local.dir = remote.dir;
+          if (local && !local.isMe && !local.isAI) {
+            applyRemotePosition(local, remote);
             local.hp = remote.hp;
             local.dead = remote.dead;
             local.doneTasks = remote.doneTasks;
             local.correctAnswers = remote.correctAnswers;
-            local.shieldEndTime = remote.shieldEndTime;
-            local.workUntil = remote.workUntil;
+            local.totalAttempts = remote.totalAttempts;
+            local.completedBitmask = remote.completedBitmask;
+            local.eliminatedAt = remote.eliminatedAt;
           }
         });
       });
 
-      unsubEvents = firebaseMultiplayer.subscribeEvents(onlineRoom.code, (event: any) => {
+      unsubEvents = firebaseMultiplayer.subscribeEvents(activeOnlineRoom.code, (event: any) => {
         if (g.over) return;
+        if (event && event.createdAt && event.createdAt < mountTimeMs - 3000) return;
         if (event && event.type && event.payload) {
-          processGameEvent(event.type, event.payload);
+          processGameEventRef.current(event.type, event.payload);
         }
       });
 
-      unsubDoors = firebaseMultiplayer.subscribeDoors(onlineRoom.code, (doorMap) => {
+      unsubDoors = firebaseMultiplayer.subscribeDoors(activeOnlineRoom.code, (doorMap) => {
         if (g.over) return;
         for (const [doorId, state] of Object.entries(doorMap)) {
           const door = g.doors.find(d => d.id === doorId);
@@ -1211,7 +1411,7 @@ export const GameScreen: React.FC<Props> = ({
         if (g.inputBuffer) g.inputBuffer.keys[k] = true;
       }
       if (e.key === 'e' || e.key === 'E' || e.key === ' ') {
-        if (!activeQuiz) {
+        if (!activeQuizRef.current) {
           interactTask();
         }
       }
@@ -1321,13 +1521,23 @@ export const GameScreen: React.FC<Props> = ({
                   c.workUntil = g.t + 2.5;
                   c.aiPending = true;
                   c.targetStation = bestStation;
+                  c.vx = 0;
+                  c.vy = 0;
                 } else {
                   const angle = Math.atan2(bestStation.y - c.y, bestStation.x - c.x);
                   const speed = getSpeed(c);
                   c.dir = Math.cos(angle) > 0 ? 1 : -1;
-                  moveEntity(c, Math.cos(angle) * speed * dt, Math.sin(angle) * speed * dt);
+                  c.vx = Math.cos(angle) * speed;
+                  c.vy = Math.sin(angle) * speed;
+                  moveEntity(c, c.vx * dt, c.vy * dt);
                 }
+              } else {
+                c.vx = 0;
+                c.vy = 0;
               }
+            } else {
+              c.vx = 0;
+              c.vy = 0;
             }
           } 
           // Local Player Movement
@@ -1401,7 +1611,9 @@ export const GameScreen: React.FC<Props> = ({
               imp.dir = Math.cos(angle) > 0 ? 1 : -1;
 
               const chaseSpeed = minDist < 280 ? 130 : 95;
-              moveEntity(imp, Math.cos(angle) * chaseSpeed * dt, Math.sin(angle) * chaseSpeed * dt);
+              imp.vx = Math.cos(angle) * chaseSpeed;
+              imp.vy = Math.sin(angle) * chaseSpeed;
+              moveEntity(imp, imp.vx * dt, imp.vy * dt);
 
               if (minDist < 390 && g.t >= (imp.shootCooldownUntil || 0)) {
                 triggerSkill(imp);
@@ -1420,6 +1632,8 @@ export const GameScreen: React.FC<Props> = ({
               }
               if (bestStation) {
                 if (bestDist < 45) {
+                  imp.vx = 0;
+                  imp.vy = 0;
                   if (imp.workUntil <= g.t) {
                     imp.workUntil = g.t + 2.0;
                     imp.doneTasks++;
@@ -1430,7 +1644,9 @@ export const GameScreen: React.FC<Props> = ({
                   const angle = Math.atan2(bestStation.y - imp.y, bestStation.x - imp.x);
                   imp.angle = angle;
                   imp.dir = Math.cos(angle) > 0 ? 1 : -1;
-                  moveEntity(imp, Math.cos(angle) * 120 * dt, Math.sin(angle) * 120 * dt);
+                  imp.vx = Math.cos(angle) * 120;
+                  imp.vy = Math.sin(angle) * 120;
+                  moveEntity(imp, imp.vx * dt, imp.vy * dt);
                 }
               }
             }
@@ -1495,60 +1711,152 @@ export const GameScreen: React.FC<Props> = ({
           return true;
         });
 
-        // 4. Smooth Lerp for Remote Players in Online Mode (Roblox / Mobile Legends exponential LERP)
+        // 4. Smooth Velocity Dead-Reckoning + Exponential LERP for Remote Players in Online Mode
+        const nowPerf = performance.now();
         for (const p of g.players) {
           if (!p.isMe && !p.isAI) {
-            const tx = (p as any).targetX ?? p.remoteTargetX;
-            const ty = (p as any).targetY ?? p.remoteTargetY;
+            const tx = p.remoteTargetX ?? (p as any).targetX;
+            const ty = p.remoteTargetY ?? (p as any).targetY;
             if (typeof tx === 'number' && typeof ty === 'number') {
-              const dist = Math.hypot(tx - p.x, ty - p.y);
-              if (dist > 250) {
-                p.x = tx;
-                p.y = ty;
-              } else if (dist > 0.3) {
-                const lerpFactor = 1 - Math.exp(-24 * dt);
-                p.x = lerp(p.x, tx, lerpFactor);
-                p.y = lerp(p.y, ty, lerpFactor);
+              const elapsed = Math.min(0.16, Math.max(0, (nowPerf - (p.remoteLastUpdate || nowPerf)) / 1000));
+              let goalX = tx + (p.remoteVx || 0) * elapsed;
+              let goalY = ty + (p.remoteVy || 0) * elapsed;
+              if (isWallHit(goalX, goalY, 13)) {
+                goalX = tx;
+                goalY = ty;
+              }
+              const dist = Math.hypot(goalX - p.x, goalY - p.y);
+              if (dist > 280) {
+                p.x = goalX;
+                p.y = goalY;
+              } else if (dist > 0.25) {
+                const lerpFactor = 1 - Math.exp(-18 * dt);
+                p.x = lerp(p.x, goalX, lerpFactor);
+                p.y = lerp(p.y, goalY, lerpFactor);
               }
             }
           }
         }
 
-        // 5. Throttled Position Broadcast (Fast 20Hz Network Sync)
-        if (onlineRoom && g.myPlayer && !g.myPlayer.dead) {
-          const nowMs = performance.now();
-          if (nowMs - g.lastNetSyncTime > 50) {
-            g.lastNetSyncTime = nowMs;
+        // 5. Smart Dual-Channel Broadcast (Fast 20Hz WS Relay + Throttled 8Hz Delta-Only Firestore Sync)
+        if (activeOnlineRoom && g.myPlayer && !g.myPlayer.dead) {
+          const curX = Math.round(g.myPlayer.x);
+          const curY = Math.round(g.myPlayer.y);
+          const curVx = Math.round(g.myPlayer.vx || 0);
+          const curVy = Math.round(g.myPlayer.vy || 0);
+          const isMoving = Math.abs(curVx) > 0 || Math.abs(curVy) > 0;
+          const prev = g.lastSentState;
+          const movedDist = Math.hypot(curX - prev.x, curY - prev.y);
+          const stateChanged =
+            prev.dir !== g.myPlayer.dir ||
+            prev.workUntil !== g.myPlayer.workUntil ||
+            prev.shieldEndTime !== g.myPlayer.shieldEndTime ||
+            (prev.wasMoving && !isMoving);
+
+          const wsElapsed = nowPerf - g.lastNetSyncTime;
+          const fsElapsed = nowPerf - g.lastFsSyncTime;
+
+          // WebSocket: 20Hz while moving or immediate on stop/state change
+          const shouldSendWs =
+            (isMoving && wsElapsed >= 50) ||
+            stateChanged ||
+            (movedDist >= 1 && wsElapsed >= 50);
+
+          // Firestore: 8Hz (125ms) only when actually moved >= 2px or state changed, or 1.5s heartbeat
+          const shouldSendFs =
+            (movedDist >= 2 && fsElapsed >= 125) ||
+            stateChanged ||
+            fsElapsed >= 1500;
+
+          if (shouldSendWs || shouldSendFs) {
+            const updatedAt = Date.now();
             const payload = {
-              x: Math.round(g.myPlayer.x),
-              y: Math.round(g.myPlayer.y),
+              playerId: g.myPlayer.id,
+              x: curX,
+              y: curY,
               dir: g.myPlayer.dir,
-              angle: g.myPlayer.angle,
-              vx: Math.round(g.myPlayer.vx || 0),
-              vy: Math.round(g.myPlayer.vy || 0),
+              angle: g.myPlayer.angle || 0,
+              vx: curVx,
+              vy: curVy,
               workUntil: g.myPlayer.workUntil,
-              shieldEndTime: g.myPlayer.shieldEndTime
+              shieldEndTime: g.myPlayer.shieldEndTime,
+              updatedAt
             };
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({
-                type: 'player_update',
-                ...payload
-              }));
+
+            if (shouldSendWs) {
+              g.lastNetSyncTime = nowPerf;
+              const socket = wsRef.current;
+              if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                  type: 'player_update',
+                  roomCode: activeOnlineRoom.code,
+                  ...payload
+                }));
+              }
             }
-            api.sendAction(onlineRoom.code, 'player_update', payload).catch(() => {});
+
+            if (shouldSendFs) {
+              g.lastFsSyncTime = nowPerf;
+              g.lastSentState = {
+                x: curX,
+                y: curY,
+                dir: g.myPlayer.dir,
+                angle: g.myPlayer.angle || 0,
+                workUntil: g.myPlayer.workUntil || 0,
+                shieldEndTime: g.myPlayer.shieldEndTime || 0,
+                wasMoving: isMoving
+              };
+              api.sendAction(activeOnlineRoom.code, 'player_update', payload).catch(() => {});
+            }
+          }
+
+          // Host also syncs AI bot positions at a light rate so bots move smoothly for everyone
+          if (activeOnlineRoom.hostId === g.myPlayer.id) {
+            const socket = wsRef.current;
+            const nowTs = Date.now();
+            for (const bot of g.players) {
+              if (!bot.isAI || bot.dead) continue;
+              const botAny = bot as any;
+              if (nowPerf - (botAny.lastBotWsSync || 0) >= 90) {
+                botAny.lastBotWsSync = nowPerf;
+                const botPayload = {
+                  playerId: bot.id,
+                  x: Math.round(bot.x),
+                  y: Math.round(bot.y),
+                  dir: bot.dir,
+                  angle: bot.angle || 0,
+                  vx: Math.round(bot.vx || 0),
+                  vy: Math.round(bot.vy || 0),
+                  workUntil: bot.workUntil,
+                  shieldEndTime: bot.shieldEndTime,
+                  updatedAt: nowTs
+                };
+                if (socket && socket.readyState === WebSocket.OPEN) {
+                  socket.send(JSON.stringify({
+                    type: 'player_update',
+                    roomCode: activeOnlineRoom.code,
+                    ...botPayload
+                  }));
+                }
+                if (nowPerf - (botAny.lastBotFsSync || 0) >= 350) {
+                  botAny.lastBotFsSync = nowPerf;
+                  api.sendAction(activeOnlineRoom.code, 'player_update', botPayload).catch(() => {});
+                }
+              }
+            }
           }
         }
 
-        // React HUD state
+        // React HUD state (ONLY trigger setState when values actually change to eliminate 60fps React re-renders)
+        const hud = lastHudRef.current;
         if (g.myPlayer) {
-          setHudLives(g.myPlayer.hp);
-          setHudRoom(ROOMS[getRoomAt(g.myPlayer.x, g.myPlayer.y)]);
-          setHudSpeed(`x${(getSpeed(g.myPlayer)/200).toFixed(2)}`);
-          setShieldCooldownLeft(Math.max(0, Math.ceil(g.myPlayer.shieldCooldownUntil - g.t)));
-          setIsShieldActive(g.myPlayer.shieldEndTime > g.t);
-          setCanInteractTask(!!findNearStation(g.myPlayer, g.t));
+          const nextLives = g.myPlayer.hp;
+          const nextRoom = ROOMS[getRoomAt(g.myPlayer.x, g.myPlayer.y)];
+          const nextSpeed = `x${(getSpeed(g.myPlayer)/200).toFixed(2)}`;
+          const nextShieldCd = Math.max(0, Math.ceil(g.myPlayer.shieldCooldownUntil - g.t));
+          const nextShieldActive = g.myPlayer.shieldEndTime > g.t;
+          const nextCanTask = !!findNearStation(g.myPlayer, g.t);
 
-          // Deteksi Pintu Terdekat untuk Interaksi Buka/Tutup
           let closestDoor: RoomDoor | null = null;
           let minD = 85;
           for (const d of g.doors) {
@@ -1560,16 +1868,29 @@ export const GameScreen: React.FC<Props> = ({
               closestDoor = d;
             }
           }
-          setNearDoor(closestDoor);
+          const nextDoorId = closestDoor ? closestDoor.id : '';
+          const nextDoorOpen = closestDoor ? closestDoor.isOpen : false;
+
+          if (hud.lives !== nextLives) { hud.lives = nextLives; setHudLives(nextLives); }
+          if (hud.room !== nextRoom) { hud.room = nextRoom; setHudRoom(nextRoom); }
+          if (hud.speed !== nextSpeed) { hud.speed = nextSpeed; setHudSpeed(nextSpeed); }
+          if (hud.shieldCd !== nextShieldCd) { hud.shieldCd = nextShieldCd; setShieldCooldownLeft(nextShieldCd); }
+          if (hud.shieldActive !== nextShieldActive) { hud.shieldActive = nextShieldActive; setIsShieldActive(nextShieldActive); }
+          if (hud.canTask !== nextCanTask) { hud.canTask = nextCanTask; setCanInteractTask(nextCanTask); }
+          if (hud.doorId !== nextDoorId || hud.doorOpen !== nextDoorOpen) {
+            hud.doorId = nextDoorId;
+            hud.doorOpen = nextDoorOpen;
+            setNearDoor(closestDoor ? { ...closestDoor } : null);
+          }
         }
 
         const crewAlive = g.players.filter(p => p.role === 'crew' && !p.dead).length;
         const impAlive = g.players.filter(p => p.role === 'impostor' && !p.dead).length;
-        setSurvivingCrew(crewAlive);
-        setSurvivingImps(impAlive);
+        if (hud.crewAlive !== crewAlive) { hud.crewAlive = crewAlive; setSurvivingCrew(crewAlive); }
+        if (hud.impAlive !== impAlive) { hud.impAlive = impAlive; setSurvivingImps(impAlive); }
       }
 
-      drawCanvas();
+      drawCanvas(dt);
 
       if (!g.over) {
         animId = requestAnimationFrame(loop);
@@ -1582,14 +1903,16 @@ export const GameScreen: React.FC<Props> = ({
       cancelAnimationFrame(animId);
       if (unsubPlayers) unsubPlayers();
       if (unsubEvents) unsubEvents();
+      if (unsubDoors) unsubDoors();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
       if (bannerTimeoutRef.current) clearTimeout(bannerTimeoutRef.current);
     };
-  }, [config, isSpectator, playerName, playerClass, checkGameEndCondition, damageCrew, interactTask, triggerSkill, showBanner, ws, onlineRoom, initialOnlinePlayers, initialStations, myPlayerId]);
+  }, [onlineRoom?.code, isSpectator, myPlayerId, checkGameEndCondition, damageCrew, interactTask, triggerSkill, showBanner]);
 
   // Canvas Drawing
-  const drawCanvas = () => {
+  const drawCanvas = (dt: number = 0.016) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -1623,7 +1946,7 @@ export const GameScreen: React.FC<Props> = ({
         g.cameraPos.x = targetCx;
         g.cameraPos.y = targetCy;
       } else {
-        const camFactor = 1 - Math.exp(-14 * (g.t ? 0.016 : 0.016));
+        const camFactor = 1 - Math.exp(-14 * dt);
         g.cameraPos.x = lerp(g.cameraPos.x, targetCx, camFactor);
         g.cameraPos.y = lerp(g.cameraPos.y, targetCy, camFactor);
       }
@@ -2314,12 +2637,7 @@ export const GameScreen: React.FC<Props> = ({
               {/* Bottom Left: Floating Joystick 360° or D-Pad */}
               <div className="pointer-events-auto select-none touch-none scale-85 sm:scale-100 origin-bottom-left">
                 {controlMode === 'joystick' ? (
-                  <JoystickControl
-                    onMove={(vector) => {
-                      gameRef.current.joystickVector = vector;
-                      if (gameRef.current.inputBuffer) gameRef.current.inputBuffer.joystick = vector;
-                    }}
-                  />
+                  <JoystickControl onMove={handleJoystickMove} />
                 ) : (
                   <div className="grid grid-cols-3 grid-rows-3 gap-1 w-32 h-32 sm:w-36 sm:h-36 bg-[#14261f]/85 backdrop-blur-md p-1.5 rounded-2xl border border-[#335a49]/80 shadow-2xl">
                     <div></div>

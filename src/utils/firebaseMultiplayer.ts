@@ -636,6 +636,23 @@ export const firebaseMultiplayer = {
   },
 
   /**
+   * End game and broadcast match summary
+   */
+  async endGame(roomCode: string, summary: MatchSummary) {
+    try {
+      const cleanCode = roomCode.trim().toUpperCase();
+      await updateDoc(doc(db, 'rooms', cleanCode), sanitizeForFirestore({
+        status: 'ended',
+        winnerTeam: summary.winnerTeam,
+        winnerTitle: summary.winnerTitle,
+        winnerReason: summary.reason,
+        updatedAt: Date.now()
+      }) as any);
+      await this.sendEvent(cleanCode, 'game_over', { summary });
+    } catch {}
+  },
+
+  /**
    * Return room to lobby
    */
   async returnToLobby(roomCode: string) {

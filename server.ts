@@ -817,7 +817,7 @@ app.post('/api/room/:code/action', (req, res) => {
   res.json({ status: 'ignored' });
 });
 
-// WebSocket Protocol handling
+// WebSocket Protocol handling (Supports both in-memory rooms and lightweight relay for Firestore rooms)
 wss.on('connection', (ws) => {
   const clientId = 'c_' + Math.random().toString(36).substring(2, 9);
   const client: ConnectedClient = { ws, id: clientId, roomCode: null };
@@ -825,49 +825,114 @@ wss.on('connection', (ws) => {
 
   ws.send(JSON.stringify({ type: 'connected', clientId }));
 
+  const relayToWsRoom = (roomCode: string, message: any, excludeWs?: WebSocket) => {
+    const json = JSON.stringify(message);
+    for (const c of clients.values()) {
+      if (c.roomCode === roomCode && c.ws.readyState === WebSocket.OPEN) {
+        if (excludeWs && c.ws === excludeWs) continue;
+        c.ws.send(json);
+      }
+    }
+  };
+
   ws.on('message', (data) => {
     try {
       const msg = JSON.parse(data.toString());
-      if (msg.roomCode) client.roomCode = msg.roomCode;
-      // Also map client message to room event handling
-      const room = client.roomCode ? rooms.get(client.roomCode) : null;
-      if (room && msg.type === 'player_update') {
-        const player = room.players.get(client.id);
-        if (player) {
-          if (typeof msg.x === 'number') player.x = msg.x;
-          if (typeof msg.y === 'number') player.y = msg.y;
-          if (typeof msg.dir === 'number') player.dir = msg.dir;
-          if (typeof msg.angle === 'number') player.angle = msg.angle;
-          if (typeof msg.workUntil === 'number') player.workUntil = msg.workUntil;
-          if (typeof msg.shieldEndTime === 'number') player.shieldEndTime = msg.shieldEndTime;
+      if (msg.roomCode) {
+        client.roomCode = String(msg.roomCode).trim().toUpperCase();
+      }
+      if (msg.playerId) {
+        client.id = String(msg.playerId);
+      }
 
-          broadcastToRoom(room, {
-            type: 'player_moved',
-            playerId: player.id,
-            x: player.x,
-            y: player.y,
-            dir: player.dir,
-            angle: player.angle,
-            workUntil: player.workUntil,
-            shieldEndTime: player.shieldEndTime
-          }, ws);
+      if (msg.type === 'join_ws_room' || msg.type === 'reconnect_player') {
+        if (msg.roomCode) client.roomCode = String(msg.roomCode).trim().toUpperCase();
+        if (msg.playerId) client.id = String(msg.playerId);
+        const room = client.roomCode ? rooms.get(client.roomCode) : null;
+        if (room && client.id) {
+          const existing = room.players.get(client.id);
+          if (existing) {
+            ws.send(JSON.stringify({
+              type: 'reconnected',
+              room: getSanitizedRoomData(room),
+              players: Array.from(room.players.values()),
+              myPlayer: existing
+            }));
+          }
         }
-      } else if (room && msg.type === 'toggle_door') {
+        return;
+      }
+
+      const activeRoomCode = client.roomCode;
+      if (!activeRoomCode) return;
+
+      const room = rooms.get(activeRoomCode);
+
+      if (msg.type === 'player_update') {
+        const pid = msg.playerId || client.id;
+        if (room) {
+          const player = room.players.get(pid);
+          if (player) {
+            if (typeof msg.x === 'number') player.x = msg.x;
+            if (typeof msg.y === 'number') player.y = msg.y;
+            if (typeof msg.dir === 'number') player.dir = msg.dir;
+            if (typeof msg.angle === 'number') player.angle = msg.angle;
+            if (typeof msg.workUntil === 'number') player.workUntil = msg.workUntil;
+            if (typeof msg.shieldEndTime === 'number') player.shieldEndTime = msg.shieldEndTime;
+          }
+        }
+        relayToWsRoom(activeRoomCode, {
+          type: 'player_moved',
+          playerId: pid,
+          x: msg.x,
+          y: msg.y,
+          dir: msg.dir,
+          angle: msg.angle,
+          vx: msg.vx || 0,
+          vy: msg.vy || 0,
+          workUntil: msg.workUntil,
+          shieldEndTime: msg.shieldEndTime,
+          updatedAt: msg.updatedAt || Date.now()
+        }, ws);
+      } else if (msg.type === 'toggle_door') {
         const doorId = String(msg.doorId || '');
         const isOpen = !!msg.isOpen;
         const ts = Number(msg.timestamp || Date.now());
 
-        if (!(room as any).doorStates) (room as any).doorStates = new Map();
-        const existing = (room as any).doorStates.get(doorId);
+        if (room) {
+          if (!(room as any).doorStates) (room as any).doorStates = new Map();
+          const existing = (room as any).doorStates.get(doorId);
 
-        if (!existing || (ts > existing.updatedAt && (ts - existing.updatedAt >= 500 || existing.isOpen !== isOpen))) {
-          (room as any).doorStates.set(doorId, { isOpen, updatedAt: ts });
-          pushRoomEvent(room, 'toggle_door', {
+          if (!existing || (ts > existing.updatedAt && (ts - existing.updatedAt >= 500 || existing.isOpen !== isOpen))) {
+            (room as any).doorStates.set(doorId, { isOpen, updatedAt: ts });
+            pushRoomEvent(room, 'toggle_door', {
+              doorId,
+              isOpen,
+              timestamp: ts
+            });
+          }
+        } else {
+          relayToWsRoom(activeRoomCode, {
+            type: 'toggle_door',
             doorId,
             isOpen,
             timestamp: ts
-          });
+          }, ws);
         }
+      } else if (
+        msg.type === 'shoot_bullet' ||
+        msg.type === 'bullet_fired' ||
+        msg.type === 'use_shield' ||
+        msg.type === 'shield_used' ||
+        msg.type === 'task_progress' ||
+        msg.type === 'player_damaged' ||
+        msg.type === 'player_eliminated' ||
+        msg.type === 'game_over'
+      ) {
+        relayToWsRoom(activeRoomCode, {
+          ...msg,
+          playerId: msg.playerId || client.id
+        }, ws);
       }
     } catch (e) {
       console.error('Error in WS message', e);

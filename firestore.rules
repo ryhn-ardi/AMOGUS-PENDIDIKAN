@@ -26,6 +26,11 @@ service cloud.firestore {
       match /events/{eventId} {
         allow read, write: if true;
       }
+
+      // Doors subcollection: allow synchronized door open/close state
+      match /doors/{doorId} {
+        allow read, write: if true;
+      }
     }
   }
 }

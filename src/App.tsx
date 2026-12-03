@@ -57,6 +57,9 @@ export default function App() {
   const [isReconnecting, setIsReconnecting] = useState<boolean>(false);
   const onlineRoomRef = useRef<OnlineRoomData | null>(onlineRoom);
   const myPlayerRef = useRef<Player | null>(myPlayer);
+  const viewRef = useRef(view);
+  const latestRoomPlayersRef = useRef<Player[]>(roomPlayers);
+  const identityRef = useRef({ playerName, playerClass, attendanceNumber });
 
   useEffect(() => {
     onlineRoomRef.current = onlineRoom;
@@ -65,6 +68,17 @@ export default function App() {
   useEffect(() => {
     myPlayerRef.current = myPlayer;
   }, [myPlayer]);
+
+  useEffect(() => {
+    viewRef.current = view;
+    if (view === 'online_lobby' && latestRoomPlayersRef.current.length > 0) {
+      setRoomPlayers(latestRoomPlayersRef.current);
+    }
+  }, [view]);
+
+  useEffect(() => {
+    identityRef.current = { playerName, playerClass, attendanceNumber };
+  }, [playerName, playerClass, attendanceNumber]);
   const [initialOnlineStations, setInitialOnlineStations] = useState<TaskStation[]>([]);
   const [chatMessages, setChatMessages] = useState<Array<{ senderName: string; senderClass?: string; senderColor: string; text: string; time: string }>>([]);
   const [onlineError, setOnlineError] = useState<string>('');
@@ -245,9 +259,9 @@ export default function App() {
           if (sess && sess.code) {
             const res = await api.joinRoom({
               roomCode: sess.code,
-              name: sess.name || playerName,
-              playerClass: sess.playerClass || playerClass,
-              attendanceNumber: sess.attendanceNumber || attendanceNumber,
+              name: sess.name || identityRef.current.playerName,
+              playerClass: sess.playerClass || identityRef.current.playerClass,
+              attendanceNumber: sess.attendanceNumber || identityRef.current.attendanceNumber,
               isSpectator: sess.isSpectator
             });
             setOnlineRoom(res.room);
@@ -293,42 +307,57 @@ export default function App() {
       window.removeEventListener('offline', handleOffline);
       if (wsRef.current) wsRef.current.close();
     };
-  }, [connectWebSocket, playerName, playerClass, attendanceNumber]);
+  }, [connectWebSocket]);
 
   // Real-time Firebase Synchronization for Lobby and Room
   useEffect(() => {
-    if (!onlineRoom) return;
+    if (!onlineRoom?.code) return;
+    const roomCode = onlineRoom.code;
 
     // 1. Subscribe to Room document (status changes, stations, etc.)
-    const unsubRoom = firebaseMultiplayer.subscribeRoom(onlineRoom.code, (updatedRoom) => {
+    const unsubRoom = firebaseMultiplayer.subscribeRoom(roomCode, (updatedRoom) => {
       if (!updatedRoom) {
         setOnlineRoom(null);
         setView('menu');
         return;
       }
-      setOnlineRoom(updatedRoom);
 
-      if (updatedRoom.status === 'playing' && view !== 'game') {
+      const prev = onlineRoomRef.current;
+      const changedSignificantly =
+        !prev ||
+        prev.code !== updatedRoom.code ||
+        prev.status !== updatedRoom.status ||
+        prev.hostId !== updatedRoom.hostId;
+
+      if (changedSignificantly || viewRef.current !== 'game') {
+        setOnlineRoom(updatedRoom);
+      }
+
+      if (updatedRoom.status === 'playing' && viewRef.current !== 'game') {
         if ((updatedRoom as any).stations) {
           setInitialOnlineStations((updatedRoom as any).stations);
         }
         setIsOnlineMode(true);
         setView('game');
-      } else if (updatedRoom.status === 'lobby' && view === 'game') {
+      } else if (updatedRoom.status === 'lobby' && viewRef.current === 'game') {
         setView('online_lobby');
       }
     });
 
     // 2. Subscribe to Players in the Room (live joins, leaves, role updates)
     const currentClientId = getClientId();
-    const unsubPlayers = firebaseMultiplayer.subscribePlayers(onlineRoom.code, currentClientId, (players) => {
-      setRoomPlayers(players);
-      const me = players.find(p => p.id === currentClientId);
-      if (me) setMyPlayer(me);
+    const unsubPlayers = firebaseMultiplayer.subscribePlayers(roomCode, currentClientId, (players) => {
+      latestRoomPlayersRef.current = players;
+      // During active gameplay, GameScreen handles real-time player updates directly without App re-renders
+      if (viewRef.current !== 'game') {
+        setRoomPlayers(players);
+        const me = players.find(p => p.id === currentClientId);
+        if (me) setMyPlayer(me);
+      }
     });
 
-    // 3. Subscribe to Real-time Events (chats, bullet triggers, announcements)
-    const unsubEvents = firebaseMultiplayer.subscribeEvents(onlineRoom.code, (event) => {
+    // 3. Subscribe to Real-time Events (chats, game announcements)
+    const unsubEvents = firebaseMultiplayer.subscribeEvents(roomCode, (event) => {
       if (event.type === 'chat_message') {
         setChatMessages(prev => [
           ...prev.slice(-30),
@@ -340,7 +369,7 @@ export default function App() {
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           }
         ]);
-      } else if (event.type === 'game_started') {
+      } else if (event.type === 'game_started' && viewRef.current !== 'game') {
         setIsOnlineMode(true);
         setView('game');
       } else if (event.type === 'returned_to_lobby') {
@@ -354,7 +383,7 @@ export default function App() {
       unsubPlayers();
       unsubEvents();
     };
-  }, [onlineRoom?.code, view]);
+  }, [onlineRoom?.code]);
 
   const handleSaveQuestions = (newQuestions: Question[]) => {
     setQuestions(newQuestions);

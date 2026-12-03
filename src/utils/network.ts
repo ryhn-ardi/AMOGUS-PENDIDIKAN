@@ -68,16 +68,27 @@ export const api = {
     if (type === 'start_game') {
       await firebaseMultiplayer.startGame(cleanCode, payload.questions || [], payload.config || ({} as any));
     } else if (type === 'player_update' || type === 'player_moved') {
-      const clientId = getClientId();
-      const updates = {
-        x: payload.x,
-        y: payload.y,
-        dir: payload.dir,
-        angle: payload.angle,
-        workUntil: payload.workUntil,
-        shieldEndTime: payload.shieldEndTime
+      const targetId = payload.playerId || getClientId();
+      const updates: Partial<Player> = {
+        updatedAt: payload.updatedAt || Date.now()
       };
-      await firebaseMultiplayer.updatePlayerState(cleanCode, clientId, updates);
+      if (typeof payload.x === 'number') updates.x = payload.x;
+      if (typeof payload.y === 'number') updates.y = payload.y;
+      if (typeof payload.dir === 'number') updates.dir = payload.dir;
+      if (typeof payload.angle === 'number') updates.angle = payload.angle;
+      if (typeof payload.vx === 'number') updates.vx = payload.vx;
+      if (typeof payload.vy === 'number') updates.vy = payload.vy;
+      if (typeof payload.workUntil === 'number') updates.workUntil = payload.workUntil;
+      if (typeof payload.shieldEndTime === 'number') updates.shieldEndTime = payload.shieldEndTime;
+      if (typeof payload.hp === 'number') updates.hp = payload.hp;
+      if (typeof payload.dead === 'boolean') updates.dead = payload.dead;
+      if (typeof payload.doneTasks === 'number') updates.doneTasks = payload.doneTasks;
+      if (typeof payload.correctAnswers === 'number') updates.correctAnswers = payload.correctAnswers;
+      if (typeof payload.wrongAnswers === 'number') updates.wrongAnswers = payload.wrongAnswers;
+      if (typeof payload.totalAttempts === 'number') updates.totalAttempts = payload.totalAttempts;
+      if (typeof payload.completedBitmask === 'number') updates.completedBitmask = payload.completedBitmask;
+      if (payload.eliminatedAt !== undefined) updates.eliminatedAt = payload.eliminatedAt;
+      await firebaseMultiplayer.updatePlayerState(cleanCode, targetId, updates);
     } else if (type === 'add_bot') {
       await firebaseMultiplayer.addBot(cleanCode, payload.config || ({} as any));
     } else if (type === 'clear_bots') {
@@ -86,6 +97,8 @@ export const api = {
       await firebaseMultiplayer.returnToLobby(cleanCode);
     } else if (type === 'leave_room') {
       await firebaseMultiplayer.leaveRoom(cleanCode, getClientId());
+    } else if (type === 'end_game') {
+      await firebaseMultiplayer.endGame(cleanCode, payload.summary);
     } else {
       await firebaseMultiplayer.sendEvent(cleanCode, type, payload);
     }

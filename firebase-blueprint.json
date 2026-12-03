@@ -203,6 +203,32 @@
         }
       },
       "required": ["id", "type", "createdAt"]
+    },
+    "Door": {
+      "title": "Door",
+      "description": "Synchronized door open/close state in a room",
+      "type": "object",
+      "properties": {
+        "doorId": {
+          "type": "string",
+          "description": "Identifier of the sliding door",
+          "maxLength": 32
+        },
+        "isOpen": {
+          "type": "boolean",
+          "description": "Whether the door is currently open"
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Timestamp in milliseconds for conflict resolution"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Client ID of last player who interacted",
+          "maxLength": 64
+        }
+      },
+      "required": ["doorId", "isOpen", "updatedAt"]
     }
   },
   "firestore": {
@@ -217,6 +243,10 @@
     "/rooms/{roomCode}/events/{eventId}": {
       "schema": { "$ref": "#/entities/GameEvent" },
       "description": "Broadcast actions (bullet shots, chat messages, hits)"
+    },
+    "/rooms/{roomCode}/doors/{doorId}": {
+      "schema": { "$ref": "#/entities/Door" },
+      "description": "Debounced door states for each room"
     }
   }
 }

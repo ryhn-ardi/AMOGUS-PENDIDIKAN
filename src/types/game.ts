@@ -47,6 +47,11 @@ export interface Player {
   vy?: number;
   remoteTargetX?: number;
   remoteTargetY?: number;
+  remoteVx?: number;
+  remoteVy?: number;
+  remoteLastUpdate?: number;
+  remoteNetTimestamp?: number;
+  updatedAt?: number;
   completedBitmask: number;
   lockedStations: Record<number, number>;
   
