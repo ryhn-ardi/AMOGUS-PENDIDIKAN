@@ -55,6 +55,7 @@ export default function App() {
   const [roomPlayers, setRoomPlayers] = useState<Player[]>([]);
   const [myPlayer, setMyPlayer] = useState<Player | null>(null);
   const [isReconnecting, setIsReconnecting] = useState<boolean>(false);
+  const [wsVersion, setWsVersion] = useState<number>(0);
   const onlineRoomRef = useRef<OnlineRoomData | null>(onlineRoom);
   const myPlayerRef = useRef<Player | null>(myPlayer);
   const viewRef = useRef(view);
@@ -166,6 +167,7 @@ export default function App() {
         setServerOnline(true);
         reconnectAttemptsRef.current = 0;
         setIsReconnecting(false);
+        setWsVersion(v => v + 1);
 
         // Re-register active session on WebSocket server immediately
         if (onlineRoomRef.current && myPlayerRef.current) {
@@ -302,7 +304,17 @@ export default function App() {
       if (savedAbsen) setAttendanceNumber(savedAbsen);
     } catch {}
 
+    // 25s WebSocket heartbeat keepalive to prevent Cloud Run / proxy idle disconnects
+    const wsPingTimer = setInterval(() => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'ping', t: Date.now() }));
+        } catch {}
+      }
+    }, 25000);
+
     return () => {
+      clearInterval(wsPingTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       if (wsRef.current) wsRef.current.close();
@@ -875,7 +887,7 @@ export default function App() {
             playerName={playerName}
             playerClass={playerClass}
             attendanceNumber={attendanceNumber}
-            ws={isOnlineMode ? wsRef.current : null}
+            ws={isOnlineMode && wsVersion >= 0 ? wsRef.current : null}
             onlineRoom={isOnlineMode ? onlineRoom : null}
             initialOnlinePlayers={isOnlineMode ? roomPlayers : undefined}
             initialStations={isOnlineMode ? initialOnlineStations : undefined}

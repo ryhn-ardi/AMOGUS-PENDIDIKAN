@@ -315,7 +315,7 @@ const JoystickControl: React.FC<JoystickControlProps> = ({ onMove }) => {
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchEnd}
-      className="relative w-36 h-36 rounded-full bg-[#14261f]/90 border-2 border-[#f5d547]/60 shadow-2xl touch-none select-none flex items-center justify-center backdrop-blur-xs cursor-pointer"
+      className="relative w-36 h-36 rounded-full bg-[#14261f]/90 border-2 border-[#f5d547]/60 shadow-2xl touch-none select-none flex items-center justify-center cursor-pointer"
     >
       {/* Outer Mobile Legends Ring Grid */}
       <div className="absolute inset-1.5 rounded-full border border-[#f5d547]/40 pointer-events-none flex items-center justify-center">
@@ -407,6 +407,8 @@ export const GameScreen: React.FC<Props> = ({
   const playerClassRef = useRef(playerClass);
   const attendanceNumberRef = useRef(attendanceNumber);
   const activeQuizRef = useRef(activeQuiz);
+  const spectatorTargetIdRef = useRef(spectatorTargetId);
+  const staticWorldCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => { wsRef.current = ws; }, [ws]);
   useEffect(() => { onlineRoomRef.current = onlineRoom; }, [onlineRoom]);
@@ -418,6 +420,7 @@ export const GameScreen: React.FC<Props> = ({
   useEffect(() => { playerClassRef.current = playerClass; }, [playerClass]);
   useEffect(() => { attendanceNumberRef.current = attendanceNumber; }, [attendanceNumber]);
   useEffect(() => { activeQuizRef.current = activeQuiz; }, [activeQuiz]);
+  useEffect(() => { spectatorTargetIdRef.current = spectatorTargetId; }, [spectatorTargetId]);
 
   const lastHudRef = useRef({
     lives: -1,
@@ -452,6 +455,7 @@ export const GameScreen: React.FC<Props> = ({
     activeStationIndex: number | null;
     lastNetSyncTime: number;
     lastFsSyncTime: number;
+    netSeq: number;
     lastSentState: {
       x: number;
       y: number;
@@ -481,6 +485,7 @@ export const GameScreen: React.FC<Props> = ({
     activeStationIndex: null,
     lastNetSyncTime: 0,
     lastFsSyncTime: 0,
+    netSeq: 0,
     lastSentState: {
       x: 0,
       y: 0,
@@ -1027,6 +1032,24 @@ export const GameScreen: React.FC<Props> = ({
   }, [checkGameEndCondition, showBanner]);
 
   const processGameEventRef = useRef<(type: string, payload: any) => void>(() => {});
+  const handlersRef = useRef({
+    checkGameEndCondition,
+    damageCrew,
+    interactTask,
+    triggerSkill,
+    toggleDoor,
+    showBanner
+  });
+  useEffect(() => {
+    handlersRef.current = {
+      checkGameEndCondition,
+      damageCrew,
+      interactTask,
+      triggerSkill,
+      toggleDoor,
+      showBanner
+    };
+  }, [checkGameEndCondition, damageCrew, interactTask, triggerSkill, toggleDoor, showBanner]);
 
   // Attach WebSocket message handler & room registration cleanly without resetting the game loop on reconnect
   useEffect(() => {
@@ -1083,6 +1106,47 @@ export const GameScreen: React.FC<Props> = ({
     g.cameraPos = { x: 0, y: 0 };
     g.lastNetSyncTime = 0;
     g.lastFsSyncTime = 0;
+    g.netSeq = 0;
+
+    // Pre-render static school world (floors, grid, furniture, walls) once onto offscreen canvas for locked 60+ FPS
+    if (typeof document !== 'undefined' && !staticWorldCanvasRef.current) {
+      const off = document.createElement('canvas');
+      off.width = W;
+      off.height = H;
+      const octx = off.getContext('2d');
+      if (octx) {
+        for (let i = 0; i < 6; i++) {
+          const rx = (i % 3) * RS;
+          const ry = Math.floor(i / 3) * RS;
+          octx.fillStyle = FLOOR_COLORS[i];
+          octx.fillRect(rx, ry, RS, RS);
+
+          octx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+          octx.lineWidth = 1;
+          for (let k = 60; k < RS; k += 60) {
+            octx.beginPath();
+            octx.moveTo(rx + k, ry);
+            octx.lineTo(rx + k, ry + RS);
+            octx.moveTo(rx, ry + k);
+            octx.lineTo(rx + RS, ry + k);
+            octx.stroke();
+          }
+
+          drawFurniture(octx, i, rx, ry);
+
+          octx.fillStyle = "rgba(243, 239, 220, 0.55)";
+          octx.font = "600 24px 'Fredoka', system-ui";
+          octx.textAlign = "left";
+          octx.fillText(ROOMS[i], rx + 28, ry + 44);
+        }
+
+        octx.fillStyle = '#6c8f7c';
+        for (const w of BASE_WALLS) {
+          octx.fillRect(w[0], w[1], w[2], w[3]);
+        }
+        staticWorldCanvasRef.current = off;
+      }
+    }
 
     // Online Mode setup
     if (activeOnlineRoom && initPlayers && initPlayers.length > 0) {
@@ -1221,17 +1285,55 @@ export const GameScreen: React.FC<Props> = ({
       );
     }
 
-    const applyRemotePosition = (p: Player, data: any) => {
-      const incomingTs = Number(data.updatedAt || Date.now());
-      const prevTs = p.remoteNetTimestamp || 0;
-      if (incomingTs < prevTs) return; // Drop stale out-of-order packets (no rubber-banding!)
+    const applyRemotePosition = (p: Player, data: any, source: 'ws' | 'fs') => {
+      const nowPerf = performance.now();
 
-      p.remoteNetTimestamp = incomingTs;
-      p.remoteLastUpdate = performance.now();
-      if (typeof data.x === 'number') p.remoteTargetX = data.x;
-      if (typeof data.y === 'number') p.remoteTargetY = data.y;
-      if (typeof data.vx === 'number') p.remoteVx = data.vx;
-      if (typeof data.vy === 'number') p.remoteVy = data.vy;
+      // If WebSocket is actively streaming for this player (< 450ms ago), ignore slower Firestore position snapshots
+      if (source === 'fs' && p.remoteLastWsAt && nowPerf - p.remoteLastWsAt < 450) {
+        if (typeof data.workUntil === 'number') p.workUntil = data.workUntil;
+        if (typeof data.shieldEndTime === 'number') p.shieldEndTime = data.shieldEndTime;
+        return;
+      }
+
+      if (source === 'ws') {
+        p.remoteLastWsAt = nowPerf;
+        if (typeof data.seq === 'number') {
+          const prevSeq = p.remoteSeq || 0;
+          // Allow reset if sender restarted (seq dropped sharply by > 50)
+          if (data.seq < prevSeq && prevSeq - data.seq < 50) return;
+          p.remoteSeq = data.seq;
+        }
+      } else if (typeof data.updatedAt === 'number' && data.updatedAt > 0) {
+        const prevTs = p.remoteNetTimestamp || 0;
+        if (data.updatedAt < prevTs && prevTs - data.updatedAt < 5000) return;
+        p.remoteNetTimestamp = data.updatedAt;
+      }
+
+      if (typeof data.x === 'number' && typeof data.y === 'number') {
+        const vxVal = typeof data.vx === 'number' ? data.vx : 0;
+        const vyVal = typeof data.vy === 'number' ? data.vy : 0;
+        p.remoteTargetX = data.x;
+        p.remoteTargetY = data.y;
+        p.remoteVx = vxVal;
+        p.remoteVy = vyVal;
+        p.remoteLastUpdate = nowPerf;
+
+        if (!p.remoteHistory) p.remoteHistory = [];
+        const hist = p.remoteHistory;
+        const lastSnap = hist[hist.length - 1];
+        // Avoid pushing duplicate timestamps within 5ms
+        if (!lastSnap || nowPerf - lastSnap.t >= 5) {
+          hist.push({
+            x: data.x,
+            y: data.y,
+            vx: vxVal,
+            vy: vyVal,
+            t: nowPerf
+          });
+          if (hist.length > 14) hist.shift();
+        }
+      }
+
       if (typeof data.dir === 'number') p.dir = data.dir;
       if (typeof data.angle === 'number') p.angle = data.angle;
       if (typeof data.workUntil === 'number') p.workUntil = data.workUntil;
@@ -1242,7 +1344,7 @@ export const GameScreen: React.FC<Props> = ({
       if (type === 'player_moved' || type === 'player_update') {
         const p = g.players.find(x => x.id === payload.playerId);
         if (p && !p.isMe && !p.isAI) {
-          applyRemotePosition(p, payload);
+          applyRemotePosition(p, payload, payload.source === 'ws' ? 'ws' : 'fs');
         }
       } else if (type === 'bullet_fired') {
         const shooter = g.players.find(x => x.id === payload.shooterId);
@@ -1273,14 +1375,14 @@ export const GameScreen: React.FC<Props> = ({
           p.totalAttempts = payload.totalAttempts;
           p.completedBitmask = payload.completedBitmask;
         }
-        if (payload.message) showBanner(payload.message);
+        if (payload.message) handlersRef.current.showBanner(payload.message);
       } else if (type === 'player_damaged') {
         const p = g.players.find(x => x.id === payload.playerId);
         if (p && !p.isMe) {
           p.hp = payload.hp;
           sounds.playHit();
         }
-        if (payload.message) showBanner(payload.message);
+        if (payload.message) handlersRef.current.showBanner(payload.message);
       } else if (type === 'player_eliminated') {
         const p = g.players.find(x => x.id === payload.playerId);
         if (p && !p.isMe) {
@@ -1288,7 +1390,7 @@ export const GameScreen: React.FC<Props> = ({
           p.eliminatedAt = payload.eliminatedAt;
           sounds.playHit();
         }
-        if (payload.message) showBanner(payload.message);
+        if (payload.message) handlersRef.current.showBanner(payload.message);
       } else if (type === 'toggle_door') {
         const door = g.doors.find(d => d.id === payload.doorId);
         if (door) {
@@ -1360,7 +1462,7 @@ export const GameScreen: React.FC<Props> = ({
             g.players.push(local);
           }
           if (local && !local.isMe && !local.isAI) {
-            applyRemotePosition(local, remote);
+            applyRemotePosition(local, remote, 'fs');
             local.hp = remote.hp;
             local.dead = remote.dead;
             local.doneTasks = remote.doneTasks;
@@ -1412,12 +1514,12 @@ export const GameScreen: React.FC<Props> = ({
       }
       if (e.key === 'e' || e.key === 'E' || e.key === ' ') {
         if (!activeQuizRef.current) {
-          interactTask();
+          handlersRef.current.interactTask();
         }
       }
       if (e.key === 'q' || e.key === 'Q') {
         if (g.myPlayer) {
-          triggerSkill(g.myPlayer);
+          handlersRef.current.triggerSkill(g.myPlayer);
         }
       }
       if (e.key === 'f' || e.key === 'F') {
@@ -1426,7 +1528,7 @@ export const GameScreen: React.FC<Props> = ({
             const cx = d.x + d.w / 2;
             const cy = d.y + d.h / 2;
             if (Math.hypot(g.myPlayer.x - cx, g.myPlayer.y - cy) < 80) {
-              toggleDoor(d.id);
+              handlersRef.current.toggleDoor(d.id);
               break;
             }
           }
@@ -1495,13 +1597,13 @@ export const GameScreen: React.FC<Props> = ({
                 c.lockedStations[c.targetStation.i] = g.t + 6;
               }
               c.invulnerableUntil = g.t + 1.2;
-              checkGameEndCondition();
+              handlersRef.current.checkGameEndCondition();
             }
 
             if (c.workUntil <= g.t) {
               const nearestImp = g.players.find(p => p.role === 'impostor' && !p.dead && Math.hypot(p.x - c.x, p.y - c.y) < 110);
               if (nearestImp) {
-                triggerSkill(c);
+                handlersRef.current.triggerSkill(c);
               }
 
               let bestStation: TaskStation | null = null;
@@ -1583,7 +1685,7 @@ export const GameScreen: React.FC<Props> = ({
           if (!isSafe(c, g.t)) {
             for (const imp of g.players.filter(p => p.role === 'impostor' && !p.dead)) {
               if (imp.freezeUntil <= g.t && Math.hypot(c.x - imp.x, c.y - imp.y) < 26) {
-                damageCrew(c, imp);
+                handlersRef.current.damageCrew(c, imp);
                 break;
               }
             }
@@ -1616,7 +1718,7 @@ export const GameScreen: React.FC<Props> = ({
               moveEntity(imp, imp.vx * dt, imp.vy * dt);
 
               if (minDist < 390 && g.t >= (imp.shootCooldownUntil || 0)) {
-                triggerSkill(imp);
+                handlersRef.current.triggerSkill(imp);
               }
             } else {
               // Semua kru telah gugur: Impostor mengerjakan sisa soal di stasiun untuk memenuhi syarat menang!
@@ -1638,7 +1740,7 @@ export const GameScreen: React.FC<Props> = ({
                     imp.workUntil = g.t + 2.0;
                     imp.doneTasks++;
                     imp.completedBitmask |= (1 << bestStation.i);
-                    checkGameEndCondition();
+                    handlersRef.current.checkGameEndCondition();
                   }
                 } else {
                   const angle = Math.atan2(bestStation.y - imp.y, bestStation.x - imp.x);
@@ -1703,7 +1805,7 @@ export const GameScreen: React.FC<Props> = ({
                 return false;
               }
               if (!isSafe(crewP, g.t)) {
-                damageCrew(crewP, null);
+                handlersRef.current.damageCrew(crewP, null);
                 return false;
               }
             }
@@ -1711,34 +1813,75 @@ export const GameScreen: React.FC<Props> = ({
           return true;
         });
 
-        // 4. Smooth Velocity Dead-Reckoning + Exponential LERP for Remote Players in Online Mode
+        // 4. Among Us-Grade Snapshot Buffer Interpolation for Remote Players
         const nowPerf = performance.now();
         for (const p of g.players) {
           if (!p.isMe && !p.isAI) {
-            const tx = p.remoteTargetX ?? (p as any).targetX;
-            const ty = p.remoteTargetY ?? (p as any).targetY;
-            if (typeof tx === 'number' && typeof ty === 'number') {
-              const elapsed = Math.min(0.16, Math.max(0, (nowPerf - (p.remoteLastUpdate || nowPerf)) / 1000));
-              let goalX = tx + (p.remoteVx || 0) * elapsed;
-              let goalY = ty + (p.remoteVy || 0) * elapsed;
-              if (isWallHit(goalX, goalY, 13)) {
-                goalX = tx;
-                goalY = ty;
+            const hist = p.remoteHistory;
+            const usingWs = !!(p.remoteLastWsAt && nowPerf - p.remoteLastWsAt < 450);
+            const renderDelay = usingWs ? 70 : 155;
+            const renderTime = nowPerf - renderDelay;
+
+            if (hist && hist.length >= 2) {
+              // Prune snapshots older than renderTime keeping at least one bracket snapshot
+              while (hist.length > 2 && hist[1].t <= renderTime) {
+                hist.shift();
               }
-              const dist = Math.hypot(goalX - p.x, goalY - p.y);
-              if (dist > 280) {
-                p.x = goalX;
-                p.y = goalY;
-              } else if (dist > 0.25) {
-                const lerpFactor = 1 - Math.exp(-18 * dt);
-                p.x = lerp(p.x, goalX, lerpFactor);
-                p.y = lerp(p.y, goalY, lerpFactor);
+
+              const first = hist[0];
+              const second = hist[1];
+              const newest = hist[hist.length - 1];
+
+              if (renderTime <= second.t && second.t > first.t) {
+                const alpha = Math.max(0, Math.min(1, (renderTime - first.t) / (second.t - first.t)));
+                const targetX = lerp(first.x, second.x, alpha);
+                const targetY = lerp(first.y, second.y, alpha);
+                if (Math.hypot(targetX - p.x, targetY - p.y) > 280) {
+                  p.x = targetX;
+                  p.y = targetY;
+                } else {
+                  const smooth = 1 - Math.exp(-26 * dt);
+                  p.x = lerp(p.x, targetX, smooth);
+                  p.y = lerp(p.y, targetY, smooth);
+                }
+              } else {
+                // Slightly ahead of newest snapshot: gentle bounded dead-reckoning toward newest position
+                const aheadSec = Math.min(0.09, Math.max(0, (renderTime - newest.t) / 1000));
+                let goalX = newest.x + newest.vx * aheadSec * 0.55;
+                let goalY = newest.y + newest.vy * aheadSec * 0.55;
+                if (isWallHit(goalX, goalY, 13)) {
+                  goalX = newest.x;
+                  goalY = newest.y;
+                }
+                const dist = Math.hypot(goalX - p.x, goalY - p.y);
+                if (dist > 280) {
+                  p.x = goalX;
+                  p.y = goalY;
+                } else if (dist > 0.2) {
+                  const smooth = 1 - Math.exp(-18 * dt);
+                  p.x = lerp(p.x, goalX, smooth);
+                  p.y = lerp(p.y, goalY, smooth);
+                }
+              }
+            } else {
+              const tx = p.remoteTargetX ?? (p as any).targetX;
+              const ty = p.remoteTargetY ?? (p as any).targetY;
+              if (typeof tx === 'number' && typeof ty === 'number') {
+                const dist = Math.hypot(tx - p.x, ty - p.y);
+                if (dist > 280) {
+                  p.x = tx;
+                  p.y = ty;
+                } else if (dist > 0.2) {
+                  const lerpFactor = 1 - Math.exp(-18 * dt);
+                  p.x = lerp(p.x, tx, lerpFactor);
+                  p.y = lerp(p.y, ty, lerpFactor);
+                }
               }
             }
           }
         }
 
-        // 5. Smart Dual-Channel Broadcast (Fast 20Hz WS Relay + Throttled 8Hz Delta-Only Firestore Sync)
+        // 5. Smart Dual-Channel Broadcast (Fast 20Hz WS Relay + Light Firestore Checkpoint)
         if (activeOnlineRoom && g.myPlayer && !g.myPlayer.dead) {
           const curX = Math.round(g.myPlayer.x);
           const curY = Math.round(g.myPlayer.y);
@@ -1753,22 +1896,28 @@ export const GameScreen: React.FC<Props> = ({
             prev.shieldEndTime !== g.myPlayer.shieldEndTime ||
             (prev.wasMoving && !isMoving);
 
+          const socket = wsRef.current;
+          const wsOpen = !!(socket && socket.readyState === WebSocket.OPEN);
           const wsElapsed = nowPerf - g.lastNetSyncTime;
           const fsElapsed = nowPerf - g.lastFsSyncTime;
 
           // WebSocket: 20Hz while moving or immediate on stop/state change
           const shouldSendWs =
-            (isMoving && wsElapsed >= 50) ||
-            stateChanged ||
-            (movedDist >= 1 && wsElapsed >= 50);
+            wsOpen && (
+              (isMoving && wsElapsed >= 50) ||
+              stateChanged ||
+              (movedDist >= 1 && wsElapsed >= 50)
+            );
 
-          // Firestore: 8Hz (125ms) only when actually moved >= 2px or state changed, or 1.5s heartbeat
+          // Firestore: light 420ms checkpoint when WS is open (no DB congestion!), 125ms fallback when WS is down
+          const fsInterval = wsOpen ? 420 : 125;
           const shouldSendFs =
-            (movedDist >= 2 && fsElapsed >= 125) ||
+            (movedDist >= 2 && fsElapsed >= fsInterval) ||
             stateChanged ||
-            fsElapsed >= 1500;
+            fsElapsed >= 2000;
 
           if (shouldSendWs || shouldSendFs) {
+            g.netSeq++;
             const updatedAt = Date.now();
             const payload = {
               playerId: g.myPlayer.id,
@@ -1778,21 +1927,19 @@ export const GameScreen: React.FC<Props> = ({
               angle: g.myPlayer.angle || 0,
               vx: curVx,
               vy: curVy,
+              seq: g.netSeq,
               workUntil: g.myPlayer.workUntil,
               shieldEndTime: g.myPlayer.shieldEndTime,
               updatedAt
             };
 
-            if (shouldSendWs) {
+            if (shouldSendWs && socket) {
               g.lastNetSyncTime = nowPerf;
-              const socket = wsRef.current;
-              if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({
-                  type: 'player_update',
-                  roomCode: activeOnlineRoom.code,
-                  ...payload
-                }));
-              }
+              socket.send(JSON.stringify({
+                type: 'player_update',
+                roomCode: activeOnlineRoom.code,
+                ...payload
+              }));
             }
 
             if (shouldSendFs) {
@@ -1812,13 +1959,13 @@ export const GameScreen: React.FC<Props> = ({
 
           // Host also syncs AI bot positions at a light rate so bots move smoothly for everyone
           if (activeOnlineRoom.hostId === g.myPlayer.id) {
-            const socket = wsRef.current;
             const nowTs = Date.now();
             for (const bot of g.players) {
               if (!bot.isAI || bot.dead) continue;
               const botAny = bot as any;
-              if (nowPerf - (botAny.lastBotWsSync || 0) >= 90) {
+              if (nowPerf - (botAny.lastBotWsSync || 0) >= 85) {
                 botAny.lastBotWsSync = nowPerf;
+                botAny.netSeq = (botAny.netSeq || 0) + 1;
                 const botPayload = {
                   playerId: bot.id,
                   x: Math.round(bot.x),
@@ -1827,18 +1974,20 @@ export const GameScreen: React.FC<Props> = ({
                   angle: bot.angle || 0,
                   vx: Math.round(bot.vx || 0),
                   vy: Math.round(bot.vy || 0),
+                  seq: botAny.netSeq,
                   workUntil: bot.workUntil,
                   shieldEndTime: bot.shieldEndTime,
                   updatedAt: nowTs
                 };
-                if (socket && socket.readyState === WebSocket.OPEN) {
+                if (wsOpen && socket) {
                   socket.send(JSON.stringify({
                     type: 'player_update',
                     roomCode: activeOnlineRoom.code,
                     ...botPayload
                   }));
                 }
-                if (nowPerf - (botAny.lastBotFsSync || 0) >= 350) {
+                const botFsInterval = wsOpen ? 600 : 250;
+                if (nowPerf - (botAny.lastBotFsSync || 0) >= botFsInterval) {
                   botAny.lastBotFsSync = nowPerf;
                   api.sendAction(activeOnlineRoom.code, 'player_update', botPayload).catch(() => {});
                 }
@@ -1909,7 +2058,7 @@ export const GameScreen: React.FC<Props> = ({
       window.removeEventListener('blur', onBlur);
       if (bannerTimeoutRef.current) clearTimeout(bannerTimeoutRef.current);
     };
-  }, [onlineRoom?.code, isSpectator, myPlayerId, checkGameEndCondition, damageCrew, interactTask, triggerSkill, showBanner]);
+  }, [onlineRoom?.code, isSpectator, myPlayerId]);
 
   // Canvas Drawing
   const drawCanvas = (dt: number = 0.016) => {
@@ -1925,8 +2074,9 @@ export const GameScreen: React.FC<Props> = ({
 
     let targetEntity: Player | null = g.myPlayer;
     if (isSpectator) {
-      if (spectatorTargetId) {
-        targetEntity = g.players.find(p => p.id === spectatorTargetId) || null;
+      const specId = spectatorTargetIdRef.current;
+      if (specId) {
+        targetEntity = g.players.find(p => p.id === specId) || null;
       } else {
         targetEntity = null;
       }
@@ -1966,37 +2116,32 @@ export const GameScreen: React.FC<Props> = ({
     ctx.scale(scale, scale);
     ctx.translate(-cx, -cy);
 
-    // 6 Rooms
-    for (let i = 0; i < 6; i++) {
-      const rx = (i % 3) * RS;
-      const ry = Math.floor(i / 3) * RS;
-
-      ctx.fillStyle = FLOOR_COLORS[i];
-      ctx.fillRect(rx, ry, RS, RS);
-
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
-      ctx.lineWidth = 1;
-      for (let k = 60; k < RS; k += 60) {
-        ctx.beginPath();
-        ctx.moveTo(rx + k, ry);
-        ctx.lineTo(rx + k, ry + RS);
-        ctx.moveTo(rx, ry + k);
-        ctx.lineTo(rx + RS, ry + k);
-        ctx.stroke();
+    // Blit pre-rendered static world map in 1 GPU operation instead of 500+ draw calls per frame
+    const cachedBg = staticWorldCanvasRef.current;
+    if (cachedBg) {
+      if (targetEntity) {
+        const sx = Math.max(0, Math.floor(cx));
+        const sy = Math.max(0, Math.floor(cy));
+        const sw = Math.min(W - sx, cw + 2);
+        const sh = Math.min(H - sy, ch + 2);
+        if (sw > 0 && sh > 0) {
+          ctx.drawImage(cachedBg, sx, sy, sw, sh, sx, sy, sw, sh);
+        }
+      } else {
+        ctx.drawImage(cachedBg, 0, 0);
       }
-
-      drawFurniture(ctx, i, rx, ry);
-
-      ctx.fillStyle = "rgba(243, 239, 220, 0.55)";
-      ctx.font = "600 24px 'Fredoka', system-ui";
-      ctx.textAlign = "left";
-      ctx.fillText(ROOMS[i], rx + 28, ry + 44);
-    }
-
-    // Walls
-    ctx.fillStyle = '#6c8f7c';
-    for (const w of BASE_WALLS) {
-      ctx.fillRect(w[0], w[1], w[2], w[3]);
+    } else {
+      for (let i = 0; i < 6; i++) {
+        const rx = (i % 3) * RS;
+        const ry = Math.floor(i / 3) * RS;
+        ctx.fillStyle = FLOOR_COLORS[i];
+        ctx.fillRect(rx, ry, RS, RS);
+        drawFurniture(ctx, i, rx, ry);
+      }
+      ctx.fillStyle = '#6c8f7c';
+      for (const w of BASE_WALLS) {
+        ctx.fillRect(w[0], w[1], w[2], w[3]);
+      }
     }
 
     // Room Doors
@@ -2607,7 +2752,7 @@ export const GameScreen: React.FC<Props> = ({
           <div className="absolute inset-0 pointer-events-none z-30 flex flex-col justify-between p-2.5 sm:p-4">
             {/* Top Right: Mode Switcher Badge (Joystick 360° vs D-Pad) */}
             <div className="flex justify-end items-start w-full">
-              <div className="pointer-events-auto flex items-center gap-1 bg-[#14261f]/85 backdrop-blur-md px-2 py-1 rounded-full border border-[#335a49]/80 shadow-lg text-[10px] sm:text-xs text-[#a9bdb2]">
+              <div className="pointer-events-auto flex items-center gap-1 bg-[#14261f]/90 px-2 py-1 rounded-full border border-[#335a49]/80 shadow-lg text-[10px] sm:text-xs text-[#a9bdb2]">
                 <span className="hidden xs:inline font-semibold text-[#f3efdc]">Kontrol:</span>
                 <button
                   onClick={() => setControlMode('joystick')}
@@ -2639,7 +2784,7 @@ export const GameScreen: React.FC<Props> = ({
                 {controlMode === 'joystick' ? (
                   <JoystickControl onMove={handleJoystickMove} />
                 ) : (
-                  <div className="grid grid-cols-3 grid-rows-3 gap-1 w-32 h-32 sm:w-36 sm:h-36 bg-[#14261f]/85 backdrop-blur-md p-1.5 rounded-2xl border border-[#335a49]/80 shadow-2xl">
+                  <div className="grid grid-cols-3 grid-rows-3 gap-1 w-32 h-32 sm:w-36 sm:h-36 bg-[#14261f]/90 p-1.5 rounded-2xl border border-[#335a49]/80 shadow-2xl">
                     <div></div>
                     <button
                       {...bindDpad('up')}
@@ -2690,10 +2835,10 @@ export const GameScreen: React.FC<Props> = ({
                       }
                     }
                   }}
-                  className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl font-bold text-xs flex flex-col items-center justify-center shadow-xl active:scale-95 transition-all backdrop-blur-md cursor-pointer ${
+                  className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl font-bold text-xs flex flex-col items-center justify-center shadow-xl active:scale-95 transition-all cursor-pointer ${
                     nearDoor
-                      ? 'bg-[#294237]/90 border-2 border-[#f5d547] text-[#f5d547] animate-pulse ring-2 ring-[#f5d547]/40'
-                      : 'bg-[#1d3a2f]/80 border border-[#335a49] text-[#a9bdb2] opacity-70'
+                      ? 'bg-[#294237]/95 border-2 border-[#f5d547] text-[#f5d547] animate-pulse ring-2 ring-[#f5d547]/40'
+                      : 'bg-[#1d3a2f]/90 border border-[#335a49] text-[#a9bdb2] opacity-75'
                   }`}
                 >
                   <DoorOpen className="w-4 h-4 mb-0.5" />
@@ -2704,14 +2849,14 @@ export const GameScreen: React.FC<Props> = ({
                 <button
                   onClick={() => gameRef.current.myPlayer && triggerSkill(gameRef.current.myPlayer)}
                   disabled={shieldCooldownLeft > 0}
-                  className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl font-bold text-xs flex flex-col items-center justify-center shadow-xl active:scale-95 transition-all backdrop-blur-md cursor-pointer ${
+                  className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl font-bold text-xs flex flex-col items-center justify-center shadow-xl active:scale-95 transition-all cursor-pointer ${
                     isImpostor
-                      ? 'bg-[#e0463c]/90 border-2 border-[#ff8a5c] text-white'
+                      ? 'bg-[#e0463c]/95 border-2 border-[#ff8a5c] text-white'
                       : isShieldActive
-                      ? 'bg-[#7fdcff]/90 border-2 border-white text-[#0a2332] animate-pulse'
+                      ? 'bg-[#7fdcff]/95 border-2 border-white text-[#0a2332] animate-pulse'
                       : shieldCooldownLeft <= 0
-                      ? 'bg-[#2b6f8f]/90 border-2 border-[#7fdcff] text-[#f3efdc]'
-                      : 'bg-[#14261f]/80 border border-[#335a49] text-[#a9bdb2] opacity-50'
+                      ? 'bg-[#2b6f8f]/95 border-2 border-[#7fdcff] text-[#f3efdc]'
+                      : 'bg-[#14261f]/90 border border-[#335a49] text-[#a9bdb2] opacity-55'
                   }`}
                 >
                   {isImpostor ? <Skull className="w-4 h-4 mb-0.5" /> : <Shield className="w-4 h-4 mb-0.5" />}
@@ -2724,10 +2869,10 @@ export const GameScreen: React.FC<Props> = ({
                 <button
                   onClick={interactTask}
                   disabled={!canInteractTask}
-                  className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl font-bold text-xs flex flex-col items-center justify-center shadow-2xl active:scale-95 transition-all backdrop-blur-md cursor-pointer ${
+                  className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl font-bold text-xs flex flex-col items-center justify-center shadow-2xl active:scale-95 transition-all cursor-pointer ${
                     canInteractTask
                       ? 'bg-[#f5d547] text-[#14261f] ring-4 ring-[#f5d547]/50 font-extrabold animate-bounce'
-                      : 'bg-[#1d3a2f]/80 border border-[#335a49] text-[#a9bdb2] opacity-40'
+                      : 'bg-[#1d3a2f]/90 border border-[#335a49] text-[#a9bdb2] opacity-45'
                   }`}
                 >
                   <Zap className="w-5 h-5 mb-0.5" />

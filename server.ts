@@ -845,6 +845,13 @@ wss.on('connection', (ws) => {
         client.id = String(msg.playerId);
       }
 
+      if (msg.type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', t: msg.t || Date.now() }));
+        }
+        return;
+      }
+
       if (msg.type === 'join_ws_room' || msg.type === 'reconnect_player') {
         if (msg.roomCode) client.roomCode = String(msg.roomCode).trim().toUpperCase();
         if (msg.playerId) client.id = String(msg.playerId);
@@ -890,9 +897,11 @@ wss.on('connection', (ws) => {
           angle: msg.angle,
           vx: msg.vx || 0,
           vy: msg.vy || 0,
+          seq: msg.seq,
+          source: 'ws',
           workUntil: msg.workUntil,
           shieldEndTime: msg.shieldEndTime,
-          updatedAt: msg.updatedAt || Date.now()
+          updatedAt: msg.updatedAt
         }, ws);
       } else if (msg.type === 'toggle_door') {
         const doorId = String(msg.doorId || '');
